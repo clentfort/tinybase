@@ -23,6 +23,11 @@ import type {
 } from 'tinybase/persisters';
 import {createCustomPersister} from 'tinybase/persisters';
 import {createAutomergePersister} from 'tinybase/persisters/persister-automerge';
+import {createPartyKitPersister} from 'tinybase/persisters/persister-partykit-client';
+import {
+  TinyBasePartyKitServer,
+  loadStoreFromStorage,
+} from 'tinybase/persisters/persister-partykit-server';
 import {
   createLocalPersister,
   createOpfsPersister,
@@ -96,6 +101,17 @@ const objEnsure = <Value>(
     obj[id] = getDefaultValue();
   }
   return obj[id] as Value;
+};
+
+const mapEnsure = <Key, Value>(
+  map: Map<Key, Value>,
+  key: Key,
+  getDefaultValue: () => Value,
+): Value => {
+  if (!map.has(key)) {
+    map.set(key, getDefaultValue());
+  }
+  return map.get(key) as Value;
 };
 
 const docObjMatch = (
@@ -662,6 +678,120 @@ export const getMockDatabases = (variants: Variants) =>
     name,
     getMockedDatabase(...variant),
   ]) as [name: string, variant: Persistable][];
+
+const partyKitServers: Map<string, TinyBasePartyKitServer> = new Map();
+const partyKitSockets: Map<string, Set<MockPartySocket>> = new Map();
+
+class MockStorage {
+  data = new Map<string, any>();
+  async get(key: string) {
+    return this.data.get(key);
+  }
+  async put(keys: {[key: string]: any}) {
+    Object.entries(keys).forEach(([k, v]) => this.data.set(k, v));
+  }
+  async delete(keys: string | string[]) {
+    (Array.isArray(keys) ? keys : [keys]).forEach((key) =>
+      this.data.delete(key),
+    );
+  }
+  async list() {
+    return this.data;
+  }
+}
+
+class MockPartySocket extends EventTarget {
+  constructor(public partySocketOptions: any) {
+    super();
+  }
+  get name() {
+    return 'tinybase';
+  }
+  send(data: string) {
+    partyKitServers
+      .get(this.partySocketOptions.room)
+      ?.onMessage(data, {id: 'client'} as any);
+  }
+}
+
+const getPartyKitServer = (room: string) =>
+  mapEnsure(partyKitServers, room, () => {
+    const storage = new MockStorage();
+    return new TinyBasePartyKitServer({
+      storage,
+      broadcast: (data: string, without?: string[]) => {
+        partyKitSockets.get(room)?.forEach((socket) => {
+          if (!without?.includes('client')) {
+            socket.dispatchEvent(new MessageEvent('message', {data}));
+          }
+        });
+      },
+    } as any);
+  });
+
+export const mockPartyKit: Persistable<string> = {
+  beforeEach: (): void => {
+    partyKitServers.clear();
+    partyKitSockets.clear();
+    fetchMock.doMock(async (req) => {
+      const url = new URL(req.url);
+      const room = url.pathname.split('/')[3];
+      const server = getPartyKitServer(room);
+      const res = await server.onRequest(req as any);
+      return {
+        body: await res.text(),
+        status: res.status,
+        headers: Object.fromEntries(res.headers.entries()),
+      };
+    });
+  },
+  autoLoadPause: 100,
+  getLocation: async () => getUniqueId(),
+  getPersister: (store, room) => {
+    const socket = new MockPartySocket({host: 'localhost', room});
+    mapEnsure(partyKitSockets, room, () => new Set()).add(socket);
+    getPartyKitServer(room);
+    return createPartyKitPersister(store, socket as any);
+  },
+  get: async (room: string) =>
+    await loadStoreFromStorage(getPartyKitServer(room).party.storage),
+  set: async (room: string, content: Content | MergeableContent) => {
+    await mockPartyKit.write(room, JSON.stringify(content));
+  },
+  write: async (room: string, rawContent: any): Promise<void> => {
+    const server = getPartyKitServer(room);
+    const storage = server.party.storage;
+    if (typeof rawContent == 'string') {
+      try {
+        rawContent = JSON.parse(rawContent);
+      } catch {
+        await storage.put({hasStore: 1, broken: 1});
+        return;
+      }
+    }
+    const [tables, values] = rawContent;
+    const keysToSet: any = {hasStore: 1};
+    Object.entries(tables).forEach(([tableId, table]: any) => {
+      Object.entries(table).forEach(([rowId, row]: any) => {
+        Object.entries(row).forEach(([cellId, cell]: any) => {
+          keysToSet['t' + JSON.stringify([tableId, rowId, cellId]).slice(1, -1)] =
+            cell;
+        });
+      });
+    });
+    Object.entries(values ?? {}).forEach(([valueId, value]: any) => {
+      keysToSet['v' + valueId] = value;
+    });
+    await storage.put(keysToSet);
+    server.party.broadcast('s' + JSON.stringify(rawContent));
+  },
+  del: async (room: string) => {
+    partyKitServers.delete(room);
+    partyKitSockets.delete(room);
+  },
+  testMissing: false,
+  testAutoLoad: true,
+};
 
 export const mockYjs: Persistable<YDoc> = {
   autoLoadPause: 100,
